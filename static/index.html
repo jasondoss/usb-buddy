@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>USB Buddy</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔌</text></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand" id="brand" title="Boop">
+      <span class="plug">🔌</span>
+      <div>
+        <h1>USB Buddy</h1>
+        <div class="sub" id="summary">Looking for drives…</div>
+      </div>
+    </div>
+    <div class="tools">
+      <label class="toggle"><input type="checkbox" id="showInternal"> Internal disks</label>
+      <button class="ghost" id="historyBtn" title="Every drive I've met">📒 Drive history</button>
+      <button class="ghost" id="updatesBtn" title="Updates">⚙<span class="dot hidden" id="updateDot"></span></button>
+    </div>
+  </header>
+
+  <main id="disks"></main>
+
+  <section id="activity" class="activity hidden">
+    <h3>What just happened</h3>
+    <ul id="activityList"></ul>
+  </section>
+
+  <footer><span id="tip"></span></footer>
+
+  <div id="toasts"></div>
+  <div id="confetti"></div>
+
+  <div class="modal hidden" id="modal">
+    <div class="sheet">
+      <button class="close" id="modalClose" title="Close">✕</button>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

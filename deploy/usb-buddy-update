@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Pull the latest USB Buddy from GitHub and restart it. Your notes and settings are never touched.
+# Run on Picard as root:  usb-buddy-update      (⚙ → Updates in the app runs this too, through usb-buddy-updater)
+# If the new version won't compile or start, it goes back to the commit it was on.
+set -euo pipefail
+export PATH="${USBBUDDY_TEST_PATH:-}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" HOME="${HOME:-/root}"
+SRC=/opt/usb-buddy-src
+G=/usr/local/lib/usb-buddy/git
+cd "$SRC"
+before="$(git rev-parse HEAD)"
+branch="$(git rev-parse --abbrev-ref HEAD)"
+"$G" fetch -q origin "$branch"
+git merge -q --ff-only "origin/$branch"
+echo "==> Installing $(git rev-parse --short HEAD) (was ${before:0:7})"
+rollback() {
+  echo "xx That didn't work; going back to ${before:0:7}"
+  git reset -q --hard "$before"
+  bash "$SRC/deploy/install-files.sh" || true
+  systemctl restart usb-buddy || true
+}
+trap 'rollback; exit 1' ERR
+python3 -I -m py_compile usb_buddy.py
+bash "$SRC/deploy/install-files.sh"
+systemctl restart usb-buddy
+sleep 2
+systemctl is-active --quiet usb-buddy || { journalctl -u usb-buddy -n 30 --no-pager || true; false; }
+trap - ERR
+echo "==> USB Buddy $(git log -1 --format='%h %s')"

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# USB Buddy's updater, started by the app (systemd-run) with "check" or "update", and by the app once a day.
+# Checks GitHub for newer commits; on "update", runs usb-buddy-update. Leaves its findings in
+# /var/lib/usb-buddy/update/status.json for the Updates panel and the last update's output in update.log.
+set -uo pipefail
+export PATH="${USBBUDDY_TEST_PATH:-}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" HOME="${HOME:-/root}"
+U=/var/lib/usb-buddy/update
+SRC=/opt/usb-buddy-src
+G=/usr/local/lib/usb-buddy/git
+mkdir -p "$U"
+req="${1:-check}"
+j() { local s=${1-}; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/ }; s=${s//$'\r'/}; s=${s//$'\n'/\\n}; printf '"%s"' "$s"; }
+now() { date -Iseconds; }
+cd "$SRC" || exit 1
+branch="$(git rev-parse --abbrev-ref HEAD)"
+status() {   # status <state> <message> [log]
+  local cur behind commits
+  cur="$(git rev-parse HEAD)"
+  behind="$(git rev-list --count "$cur..origin/$branch" 2>/dev/null || echo 0)"
+  commits="$(git log --format='%h%x1f%s' -n 40 "$cur..origin/$branch" 2>/dev/null | while IFS=$'\x1f' read -r h s; do
+    printf '{"short":%s,"subject":%s},' "$(j "$h")" "$(j "$s")"; done)"
+  printf '{"state":%s,"message":%s,"at":%s,"checkedAt":%s,"behind":%s,"commits":[%s],"log":%s}\n' \
+    "$(j "$1")" "$(j "$2")" "$(j "$(now)")" "$(j "${checked:-}")" "${behind:-0}" "${commits%,}" "$(j "${3-}")" > "$U/status.tmp" \
+    && mv "$U/status.tmp" "$U/status.json"
+}
+checked="$(sed -n 's/.*"checkedAt":"\([^"]*\)".*/\1/p' "$U/status.json" 2>/dev/null)"
+status checking "Checking GitHub…"
+if ! out="$("$G" fetch -q origin "$branch" 2>&1)"; then status failed "Couldn't reach GitHub" "$out"; exit 0; fi
+checked="$(now)"
+behind="$(git rev-list --count "HEAD..origin/$branch")"
+if [ "$req" != update ] || [ "$behind" = 0 ]; then
+  status idle "$([ "$behind" = 0 ] && echo "Up to date" || echo "$behind new")"; exit 0
+fi
+status updating "Updating (takes a few seconds; USB Buddy restarts at the end)…"
+if /usr/local/bin/usb-buddy-update > "$U/update.log" 2>&1; then
+  status idle "Updated to $(git log -1 --format=%h)" "$(tail -n 5 "$U/update.log")"
+else
+  status failed "The update didn't finish; USB Buddy is still on the version before" "$(tail -n 40 "$U/update.log")"
+  systemctl start usb-buddy 2>/dev/null || true
+fi

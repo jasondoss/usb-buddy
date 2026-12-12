@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# git with the optional GitHub token in /etc/usb-buddy/token (only needed if the repo is private).
+if [ -s /etc/usb-buddy/token ]; then
+  export GIT_ASKPASS=/usr/local/lib/usb-buddy/askpass GIT_TERMINAL_PROMPT=0
+  exec git -c credential.helper= "$@"
+fi
+exec git "$@"

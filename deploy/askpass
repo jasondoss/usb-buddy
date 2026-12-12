@@ -1,0 +1,2 @@
+#!/bin/sh
+case "$1" in Username*) echo x-access-token ;; *) tr -d '\r\n' < /etc/usb-buddy/token ;; esac

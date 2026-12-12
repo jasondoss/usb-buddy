@@ -1,0 +1,24 @@
+# USB Buddy: web dashboard for USB drives on this Proxmox host (deploy/install.sh installs it).
+# Settings go in /etc/usb-buddy/env, which updates never overwrite. Logs: journalctl -u usb-buddy -f
+#
+# Runs as root with no mount sandboxing ON PURPOSE: mounts have to land in the host's own namespace so the
+# files LXC (which bind-mounts /srv) sees them. Don't add PrivateMounts=, ProtectSystem= or similar here.
+[Unit]
+Description=USB Buddy (USB drive dashboard)
+After=network-online.target systemd-udevd.service
+Wants=network-online.target
+
+[Service]
+Environment=USBBUDDY_PORT=8099
+Environment=USBBUDDY_ROOT=/srv
+Environment=USBBUDDY_LXC_PATH=/srv/files
+Environment=USBBUDDY_SRC=/opt/usb-buddy-src
+Environment=USBBUDDY_DATA=/var/lib/usb-buddy
+EnvironmentFile=-/etc/usb-buddy/env
+ExecStart=/usr/bin/python3 -I /opt/usb-buddy-src/usb_buddy.py
+WorkingDirectory=/opt/usb-buddy-src
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
