@@ -10,8 +10,12 @@ Open it at **http://10.0.7.21:8099** (Picard's address; the installer prints the
 ## What it does
 
 - **Lists USB drives as they come and go**, with a little party when one is plugged in and a wave goodbye when you eject it.
-- **Mount** a partition under `/srv/<label>`: **read-only** by default (journals aren't even replayed), or **read-write** if you ask.
-  The files LXC already shares `/srv`, so a mounted drive shows up in the share as `/srv/files/<label>`.
+- **Mount** a partition under `/srv/<name>`: **read-only** by default (journals aren't even replayed), or **read-write** if you ask.
+  The name is the drive's nickname (✏️) if you gave it one, else its label (or UUID). A drive with several partitions gets
+  `<nickname>` for the first and `<nickname>-<label or partN>` for the rest. The files LXC already shares `/srv`, so a
+  mounted drive shows up in the share as `/srv/files/<name>`.
+- **Rename a mounted drive and its folder moves too**: if nothing is using it, it's unmounted and mounted again at the new
+  name (same read-only/read-write). If something is (Samba, a shell sitting in it), it stays put and moves on its next mount.
 - **Browse** a mounted drive in the page: sort by name, size or date, filter, open or download files, and
   "How big is this folder, really?".
 - **Unmount** refuses if anything still has a file or folder open on the drive, and shows you who: the process, and

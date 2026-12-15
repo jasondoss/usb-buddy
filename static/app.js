@@ -120,6 +120,17 @@ function smartBadge(d) {
     extra.map((e) => `<span class="badge">${esc(e)}</span>`).join("");
 }
 
+// Mounted somewhere other than the folder its name asks for (a -2, -3… twin of it doesn't count).
+function movesLater(v) {
+  if (!v.folder || !v.mountpoint) return false;
+  const want = v.folder.split("/").pop(), have = v.mountpoint.split("/").pop();
+  return have !== want && !(have.startsWith(want + "-") && /^\d+$/.test(have.slice(want.length + 1)));
+}
+// Same rules as the server's clean_name(): what a nickname turns into as a folder.
+function folderFor(nick) {
+  return nick.replace(/[^A-Za-z0-9 ._-]/g, "_").replace(/^[ .]+|[ .]+$/g, "").slice(0, 48);
+}
+
 function volHTML(d, v) {
   const name = v.label || v.partlabel || v.kname;
   const fsClass = v.fstype || "none";
@@ -136,12 +147,14 @@ function volHTML(d, v) {
     if (v.lxcPath) h += ` · in the files LXC: <code data-copy="${esc(v.lxcPath)}" title="Copy">${esc(v.lxcPath)}</code>`;
     if (v.mountpoints.length > 1) h += ` (+${v.mountpoints.length - 1} more)`;
     h += `</div>`;
+    if (v.ours && movesLater(v)) h += `<div class="volmeta pending">🚚 New name, new folder: moves to <code>${esc(v.folder)}</code> on its next mount (it was busy when you renamed it).</div>`;
     if (v.usage && v.usage.total) {
       const pct = Math.round((v.usage.used / v.usage.total) * 100);
       h += `<div class="bar ${pct >= 90 ? "bad" : pct >= 75 ? "warn" : ""}"><div style="width:${pct}%"></div></div>
         <div class="usage"><span><b>${bytes(v.usage.used)}</b> used (${pct}%)${pct >= 99 ? " · stuffed like a Thanksgiving turkey" : pct <= 1 ? " · echo… echo…" : ""}</span><span><b>${bytes(v.usage.free)}</b> free</span></div>`;
     }
   }
+  if (!v.mounted && v.folder) h += `<div class="volmeta">Mounts at <code>${esc(v.folder)}</code></div>`;
   if (v.note) h += `<div class="volnote ${v.canMount ? "plain" : ""}">${esc(v.note)}</div>`;
   if (d.usb) {
     h += `<div class="actions">`;
@@ -174,7 +187,8 @@ function diskHTML(d, cls = "") {
       <div class="diskicon">${cls.includes("leaving") ? "👋" : diskIcon(d)}</div>
       <div style="min-width:0;flex:1">
         <div class="diskname">${esc(diskName(d))}
-          ${d.usb ? `<button class="edit" data-act="edit" data-key="${esc(d.key)}" title="Nickname and notes">✏️</button>` : ""}</div>
+          ${d.usb ? `<button class="edit" data-act="edit" data-key="${esc(d.key)}" title="Nickname and notes. The nickname is also its folder under ${esc(S.root)}">✏️</button>
+          <span class="namehint" title="The nickname is also the folder it mounts at">📁 also its folder</span>` : ""}</div>
         <div class="meta">${esc([d.vendor, d.model].filter(Boolean).join(" ") || "Unknown model")} · <b>${bytes(d.size)}</b> ·
           <code>${esc(d.path)}</code>${d.serial ? ` · S/N <code data-copy="${esc(d.serial)}" title="Copy">${esc(d.serial)}</code>` : ""}${d.usb ? "" : " · internal"}</div>
         ${seen ? `<div class="meta">${esc(seen)}</div>` : ""}
@@ -353,14 +367,31 @@ function editDisk(key) {
   showModal(`<h2>✏️ ${esc(d.nickname || d.model || "Drive")}</h2>
     <div class="dimtext">${esc(d.model || "")} · ${bytes(d.size)}${d.serial ? " · S/N " + esc(d.serial) : ""}</div>
     <div class="form">
-      <label>Nickname<input id="nick" maxlength="40" value="${esc(d.nickname || "")}" placeholder="e.g. Blue Kingston from the junk drawer"></label>
+      <label>Nickname<input id="nick" maxlength="40" value="${esc(d.nickname || "")}" placeholder="e.g. Blue Kingston from the junk drawer">
+        <span class="dimtext folderprev" id="folderprev"></span></label>
       <label>Notes (what's on it, keep or wipe…)<textarea id="note" maxlength="500" placeholder="e.g. Old UDM disk. Nothing worth keeping. Wipe later.">${esc(d.note || "")}</textarea></label>
     </div>
     <div class="row"><button id="save" class="primary">Save</button></div>`, (m) => {
+    const prev = () => {
+      const f = folderFor($("#nick", m).value);
+      $("#folderprev", m).innerHTML = f ? `📁 Also its folder: <code>${esc(S.root)}/${esc(f)}</code>`
+        : `📁 No nickname: the folder is named after the drive's label.`;
+    };
+    $("#nick", m).oninput = prev; prev();
     $("#save", m).onclick = async () => {
+      const b = $("#save", m); b.disabled = true; b.textContent = "Saving…";
       const r = await api("/api/disk", { key, nickname: $("#nick", m).value, note: $("#note", m).value });
-      if (r.ok) { closeModal(); toast("Saved. I'll remember this one.", "", "good"); poll.now?.(); }
-      else toast("Couldn't save", r.error, "bad");
+      b.disabled = false; b.textContent = "Save";
+      if (!r.ok) return toast("Couldn't save", r.error, "bad");
+      closeModal();
+      const moves = r.moves || [];
+      if (!moves.length) toast("Saved. I'll remember this one.", "", "good");
+      for (const mv of moves) {
+        if (mv.moved) { toast("📦 Moved into its new folder", mv.to, "good"); confetti(); }
+        else if (mv.error) toast("Saved, but the move went sideways", mv.error, "bad");
+        else toast("Saved. The folder moves next mount", mv.message, "warn");
+      }
+      poll.now?.();
     };
   });
 }

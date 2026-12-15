@@ -507,13 +507,35 @@ def find(kname):
     raise LookupError("That drive isn't plugged in any more.")
 
 
-def pick_dir(vol):
-    base = vol["label"] or vol["uuid"] or vol["kname"]
-    base = re.sub(r"[^A-Za-z0-9 ._-]", "_", base).strip(" .") or vol["kname"]
-    base = base[:48]
+def clean_name(name):
+    """Turn a label or nickname into a safe folder name (no slashes, no leading dots, sensible length)."""
+    return re.sub(r"[^A-Za-z0-9 ._-]", "_", name or "").strip(" .")[:48]
+
+
+def folder_base(disk, vol, mem=None):
+    """The folder a volume should live in under ROOT: the drive's nickname if it has one, else its label/UUID/kname.
+    A drive with several partitions gets the nickname for the first and nickname-<label or partN> for the rest."""
+    fallback = clean_name(vol["label"] or vol["uuid"] or vol["kname"]) or vol["kname"]
+    nick = clean_name(((mem or memory())["disks"].get(disk["key"]) or {}).get("nickname", ""))
+    if not nick:
+        return fallback
+    mountable = [v for v in disk["volumes"] if v["canMount"]] or disk["volumes"]
+    if not mountable or mountable[0]["kname"] == vol["kname"]:
+        return nick
+    num = re.search(r"(\d+)$", vol["kname"])
+    extra = vol["label"] or (f"part{num.group(1)}" if num else vol["kname"])
+    return clean_name(f"{nick}-{extra}") or fallback
+
+
+def pick_dir(vol, base=None, keep=None):
+    """A free folder under ROOT for this volume. keep: the folder it's already mounted at, which counts as free."""
+    base = (base or clean_name(vol["label"] or vol["uuid"] or vol["kname"]) or vol["kname"])[:48]
+    keep = Path(keep) if keep else None
     for i in range(1, 50):
         name = base if i == 1 else f"{base}-{i}"
         p = ROOT / name
+        if keep and p == keep:
+            return p
         if not p.exists():
             return p
         if p.is_dir() and not os.path.ismount(p) and not any(p.iterdir()):
@@ -548,7 +570,7 @@ def do_mount(kname, mode, quiet=False):
         raise ValueError(f"Already mounted at {vol['mountpoint']}.")
     if vol["fstype"] in ALWAYS_RO:
         mode = "ro"
-    mp = pick_dir(vol)
+    mp = pick_dir(vol, folder_base(disk, vol))
     mp.mkdir(parents=True, exist_ok=True)
     fstype = "ntfs3" if vol["fstype"] == "ntfs" else vol["fstype"]
     rc, out, err = run(["mount", "-t", fstype, "-o", ",".join(mount_options(vol["fstype"], mode)), vol["path"], str(mp)],
@@ -608,6 +630,64 @@ def do_unmount(kname, quiet=False):
     if not quiet:
         add_event("unmounted", f"Unmounted {vol['label'] or vol['kname']}", ", ".join(results), disk=disk["key"])
     return {"ok": True, "unmounted": results}
+
+
+def move_to_nickname(key):
+    """After a drive is renamed: move each of its mounts under ROOT to the folder its new name asks for.
+    Busy mounts stay put (we never yank a drive from under someone) and get the new folder on their next mount."""
+    with lock:
+        disk = next((d for d in state["disks"] if d["key"] == key and d["usb"]), None)
+    if disk is None:
+        return []
+    name = nice_name(disk)
+    mem = memory()
+    results = []
+    for vol in disk["volumes"]:
+        if not (vol["mounted"] and vol["ours"]):
+            continue
+        old = vol["mountpoint"]
+        new = pick_dir(vol, folder_base(disk, vol, mem), keep=old)
+        if str(new) == old:
+            continue
+        mode = "ro" if vol["readonly"] else "rw"
+        others = [m for m in vol["mountpoints"] if not m.startswith(str(ROOT) + "/")]
+        busy = [] if others else [b for m in vol["mountpoints"] for b in who_uses(m)]
+        if others or busy:
+            who = ", ".join(sorted({b["name"] for b in busy})) or "another mount outside " + str(ROOT)
+            msg = (f"{who} {'is' if len(busy) <= 1 else 'are'} still using it, so it stays at {old} for now. "
+                   f"Next time it's mounted, it moves into {new}.")
+            add_event("renamed", f"{name}: new name, same old folder (for now)", msg, disk=key)
+            results.append({"kname": vol["kname"], "moved": False, "from": old, "to": str(new), "busy": busy,
+                            "message": msg})
+            continue
+        try:
+            r = do_unmount(vol["kname"], quiet=True)
+        except Exception as e:  # noqa: BLE001
+            msg = f"Couldn't unmount it from {old} ({e}), so it stays there. It moves into {new} on its next mount."
+            add_event("renamed", f"{name}: new name, same old folder (for now)", msg, disk=key)
+            results.append({"kname": vol["kname"], "moved": False, "from": old, "to": str(new), "message": msg})
+            continue
+        if not r.get("ok") and r.get("busy"):
+            msg = f"Something grabbed it just as I tried, so it stays at {old}. It moves into {new} on its next mount."
+            add_event("renamed", f"{name}: new name, same old folder (for now)", msg, disk=key)
+            results.append({"kname": vol["kname"], "moved": False, "from": old, "to": str(new), "busy": r["busy"],
+                            "message": msg})
+            continue
+        try:
+            m = do_mount(vol["kname"], mode, quiet=True)
+        except Exception as e:  # noqa: BLE001
+            msg = f"I unmounted it from {old} but couldn't mount it again: {e}. Hit Mount to try again."
+            add_event("error", f"Moving {name} to its new folder went sideways", msg, disk=key)
+            results.append({"kname": vol["kname"], "moved": False, "from": old, "to": str(new), "error": msg})
+            continue
+        how = "read-write" if m["mode"] == "rw" else "read-only"
+        msg = f"{old} → {m['mountpoint']} ({how}). Same drive, new name on the door."
+        if r.get("error"):
+            msg += " " + r["error"]
+        add_event("moved", f"📦 {name} moved into its new folder", msg, disk=key)
+        results.append({"kname": vol["kname"], "moved": True, "from": old, "to": m["mountpoint"], "mode": m["mode"],
+                        "message": msg})
+    return results
 
 
 def do_eject(kname):
@@ -808,6 +888,7 @@ def snapshot():
         d["smart"] = (smart_cache.get(d["key"]) or {}).get("data") if d["usb"] else None
         for v in d["volumes"]:
             v["usage"] = usage(v["mountpoint"]) if v["mounted"] else None
+            v["folder"] = str(ROOT / folder_base(d, v, mem)) if d["usb"] and v["canMount"] else ""
             v["automount"] = mem["automount"].get(v["uuid"], "off") if v["uuid"] else "off"
     present = {d["key"] for d in disks}
     history = [{"key": k, "present": k in present, **v} for k, v in mem["disks"].items()]
@@ -927,11 +1008,17 @@ class Handler(BaseHTTPRequestHandler):
             m = memory()
             if key not in m["disks"]:
                 raise LookupError("I don't know that drive.")
+            before = m["disks"][key].get("nickname", "")
             for f in ("nickname", "note"):
                 if f in body:
                     m["disks"][key][f] = str(body[f])[:500 if f == "note" else 40].strip()
+            renamed = m["disks"][key].get("nickname", "") != before
             save_json(MEMORY_FILE, m)
-        return {"ok": True}
+        moves = []
+        if renamed:      # the nickname is also the folder name: move it if it's mounted
+            with op_lock:
+                moves = move_to_nickname(key)
+        return {"ok": True, "moves": moves}
 
     def save_automount(self, body):
         uuid, mode = str(body.get("uuid", ""))[:64], body.get("mode")

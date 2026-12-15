@@ -138,3 +138,7 @@ td.name a:hover { color: var(--accent); }
 @keyframes pop { from { transform: scale(.96); opacity: 0; } to { transform: none; opacity: 1; } }
 @keyframes hop { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-14px); } }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+.namehint { font-size: 11px; font-weight: 400; color: var(--dim); opacity: .7; }
+.folderprev { display: block; font-size: 12px; margin-top: 4px; }
+.volmeta.pending { color: var(--warn); }
