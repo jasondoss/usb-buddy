@@ -1008,14 +1008,14 @@ class Handler(BaseHTTPRequestHandler):
             m = memory()
             if key not in m["disks"]:
                 raise LookupError("I don't know that drive.")
-            before = m["disks"][key].get("nickname", "")
             for f in ("nickname", "note"):
                 if f in body:
                     m["disks"][key][f] = str(body[f])[:500 if f == "note" else 40].strip()
-            renamed = m["disks"][key].get("nickname", "") != before
             save_json(MEMORY_FILE, m)
         moves = []
-        if renamed:      # the nickname is also the folder name: move it if it's mounted
+        # The nickname is also the folder name: move it if it's mounted somewhere else. Saving the same name again
+        # counts too, so drives mounted before nicknames were folders can be moved with one click of Save.
+        if "nickname" in body:
             with op_lock:
                 moves = move_to_nickname(key)
         return {"ok": True, "moves": moves}
