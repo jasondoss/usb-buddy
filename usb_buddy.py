@@ -600,6 +600,14 @@ def do_unmount(kname, quiet=False):
         raise ValueError("That's an internal disk; I leave those alone.")
     if not vol["mounted"]:
         return {"ok": True, "already": True}
+    r = unmount_vol(disk, vol)
+    if r.get("ok") and not quiet:
+        add_event("unmounted", f"Unmounted {vol['label'] or vol['kname']}", ", ".join(r["unmounted"]), disk=disk["key"])
+    return r
+
+
+def unmount_vol(disk, vol):
+    """Unmount every mount of one volume, on Picard and in other namespaces (the files LXC). Refuses if anything is busy."""
     results = []
     for mp in sorted(vol["mountpoints"], key=len, reverse=True):
         busy = who_uses(mp)
@@ -627,8 +635,6 @@ def do_unmount(kname, quiet=False):
     refresh()
     if leftovers:
         return {"ok": False, "error": "Unmounted on Picard, but a copy is still mounted elsewhere:\n" + "\n".join(leftovers)}
-    if not quiet:
-        add_event("unmounted", f"Unmounted {vol['label'] or vol['kname']}", ", ".join(results), disk=disk["key"])
     return {"ok": True, "unmounted": results}
 
 
@@ -720,6 +726,227 @@ def do_eject(kname):
               "Unmounted and flushed. It didn't power down, but it's safe to unplug.", disk=disk["key"])
     refresh()
     return {"ok": True, "poweredOff": powered}
+
+
+# ---------------------------------------------------------------- format: wipe a USB drive and start fresh
+BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"      # GPT "Microsoft basic data": what Windows and Macs expect
+LINUX_DATA = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+FORMATS = {   # order = order in the dialog; the first one is the default
+    "exfat": {"nice": "exFAT", "tool": "mkfs.exfat", "pkg": "exfatprogs", "labelMax": 11, "dos": "7", "gpt": BASIC_DATA,
+              "blurb": "Windows, Mac and Linux. Big files are fine. The best pick for moving stuff around."},
+    "vfat": {"nice": "FAT32", "tool": "mkfs.vfat", "pkg": "dosfstools", "labelMax": 11, "dos": "c", "gpt": BASIC_DATA,
+             "blurb": "For old gear: car stereos, TVs, 3D printers, BIOS updates. No single file over 4 GB."},
+    "ntfs": {"nice": "NTFS", "tool": "mkfs.ntfs", "pkg": "ntfs-3g", "labelMax": 32, "dos": "7", "gpt": BASIC_DATA,
+             "blurb": "Windows' own. Macs can only read it, and Linux gets grumpy if it's pulled without ejecting."},
+    "ext4": {"nice": "ext4", "tool": "mkfs.ext4", "pkg": "e2fsprogs", "labelMax": 16, "dos": "83", "gpt": LINUX_DATA,
+             "blurb": "Linux only. Windows and Macs won't read it without extra software."},
+}
+
+
+def format_tools():
+    have_sfdisk = bool(shutil.which("sfdisk"))
+    out = []
+    for fs, f in FORMATS.items():
+        missing = [t for t, ok in (("fdisk", have_sfdisk), (f["pkg"], bool(shutil.which(f["tool"])))) if not ok]
+        out.append({"fs": fs, "nice": f["nice"], "blurb": f["blurb"], "labelMax": f["labelMax"], "ok": not missing,
+                    "install": f"apt install {' '.join(missing)}" if missing else ""})
+    return out
+
+
+def fs_label(fs, name):
+    """The volume label a filesystem will take: plain letters, digits, spaces, _ and -, cut to its length limit."""
+    s = re.sub(r"[^A-Za-z0-9 _-]", "", name or "").strip()
+    if fs == "vfat":
+        s = s.upper()       # FAT labels are upper-case; Windows would shout it anyway
+    return s[:FORMATS[fs]["labelMax"]].strip()
+
+
+def parent_disk(dev):
+    """The whole-disk kernel name behind a device path (/dev/sdb1 -> sdb, /dev/disk/by-id/... -> sdc)."""
+    name = os.path.basename(os.path.realpath(dev))
+    p = Path("/sys/class/block") / name
+    if (p / "partition").exists():
+        return os.path.basename(os.path.realpath(p / ".."))
+    return name
+
+
+def protected_reasons(disk):
+    """Everything that makes this disk off-limits for formatting. Empty list = OK to wipe."""
+    k = disk["kname"]
+    reasons = []
+    if not disk["usb"]:
+        reasons.append("It isn't a USB drive. I only ever format USB drives.")
+    if disk["ro"]:
+        reasons.append("It's write-protected. If it has a little lock switch, slide it off.")
+    for v in disk["volumes"]:
+        for h in v["holders"]:
+            reasons.append(f"{v['kname']} is part of {h['name']} ({h['type']}): RAID, LVM or encryption is using it.")
+    try:
+        if any(os.listdir(f"/sys/block/{k}/holders")):
+            reasons.append("Something (RAID, LVM or device-mapper) holds the whole disk.")
+    except OSError:
+        pass
+    # Mounted anywhere outside our folder (/, /boot, a Proxmox storage, something you mounted by hand)
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        m = parse_mountinfo(line)
+        if not m or not m["source"].startswith("/dev/"):
+            continue
+        try:
+            pd = parent_disk(m["source"])
+        except OSError:
+            continue
+        if pd == k and not m["mountpoint"].startswith(str(ROOT) + "/"):
+            what = "Picard's own system disk" if m["mountpoint"] in ("/", "/boot", "/boot/efi", "/usr", "/var") else "mounted"
+            reasons.append(f"{m['source']} is {what} at {m['mountpoint']}, outside {ROOT}. Unmount it there first.")
+    try:
+        for line in Path("/proc/swaps").read_text().splitlines()[1:]:
+            dev = line.split()[0] if line.split() else ""
+            if dev.startswith("/dev/") and parent_disk(dev) == k:
+                reasons.append(f"{dev} is in use as swap.")
+    except OSError:
+        pass
+    rc, out, _ = run(["zpool", "status", "-P", "-L"], timeout=15)
+    if rc == 0:
+        for tok in out.split():
+            if tok.startswith("/dev/"):
+                try:
+                    if parent_disk(tok) == k:
+                        reasons.append(f"{tok} belongs to an imported ZFS pool.")
+                except OSError:
+                    pass
+    return sorted(set(reasons))
+
+
+def wait_for_partition(path, timeout=20):
+    """The new partition on this disk, once the kernel and udev have both caught up."""
+    kname = os.path.basename(path)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        rc, out, _ = run(["lsblk", "-J", "-b", "-o", "KNAME,PATH,TYPE", path], timeout=10)
+        nodes = []
+        try:
+            todo = list(json.loads(out).get("blockdevices", []))
+        except ValueError:
+            todo = []
+        while todo:
+            n = todo.pop(0)
+            nodes.append(n)
+            todo += n.get("children") or []
+        kids = []
+        for n in nodes:
+            try:
+                if n.get("type") == "part" and parent_disk(n["path"]) == kname:
+                    kids.append(n)
+            except OSError:
+                pass
+        if kids and os.path.exists(kids[0]["path"]) and stat.S_ISBLK(os.stat(kids[0]["path"]).st_mode):
+            return kids[0]
+        run(["partx", "-u", path], timeout=15)
+        time.sleep(1)
+    raise RuntimeError("Wrote the new partition table, but the new partition never showed up. Unplug it, plug it back "
+                       "in and try again.")
+
+
+def mkfs_cmd(fs, label, part):
+    lab = {"exfat": ["-L", label], "vfat": ["-n", label], "ntfs": ["-L", label], "ext4": ["-L", label]}[fs] if label else []
+    if fs == "exfat":
+        return ["mkfs.exfat", *lab, part]
+    if fs == "vfat":
+        return ["mkfs.vfat", "-F", "32", *lab, part]
+    if fs == "ntfs":
+        return ["mkfs.ntfs", "-f", "-q", *lab, part]      # -f: quick (don't zero the whole drive)
+    # ext4: no space held back for root (it's a data drive) and the top folder owned by root-in-the-LXC, so the
+    # files share can write to it
+    return ["mkfs.ext4", "-F", "-q", "-m", "0", "-E", f"root_owner={SHARE_UID}:{SHARE_GID}", *lab, part]
+
+
+def do_format(body):
+    """Wipe a USB drive: one partition, one fresh filesystem, optionally a new name, optionally mounted read-write.
+    Only after the caller typed the drive's current name exactly."""
+    fs = body.get("fs", "exfat")
+    if fs not in FORMATS:
+        raise ValueError("Pick exFAT, FAT32, NTFS or ext4.")
+    tool = next(t for t in format_tools() if t["fs"] == fs)
+    if not tool["ok"]:
+        raise ValueError(f"Picard is missing the tools for {tool['nice']}. On Picard, as root: {tool['install']}")
+    name = str(body.get("name", "")).strip()[:40]
+    refresh()
+    disk, vol = find(str(body.get("dev", "")))
+    if vol is not None:
+        raise ValueError("Format works on the whole drive, not one partition.")
+    if body.get("key") and body["key"] != disk["key"]:
+        raise LookupError("That's not the drive you were looking at any more (was it swapped?). Reload and try again.")
+    want = nice_name(disk)
+    if str(body.get("confirm", "")) != want:
+        raise ValueError(f"The name doesn't match, so I didn't touch it. Type “{want}” exactly.")
+    reasons = protected_reasons(disk)
+    if reasons:
+        raise ValueError("Not formatting this one:\n" + "\n".join(reasons))
+
+    # 1. Let go of it everywhere: Picard, the files LXC (so Samba lets go too)
+    old_uuids = [v["uuid"] for v in disk["volumes"] if v["uuid"]]
+    for v in disk["volumes"]:
+        if v["mounted"] or other_namespace_mounts(v):
+            r = unmount_vol(disk, v)
+            if not r.get("ok"):
+                return r
+    refresh()
+    disk, _ = find(disk["kname"])
+    still = [m for v in disk["volumes"] for m in v["mountpoints"]] + \
+            [m["mountpoint"] for v in disk["volumes"] for m in other_namespace_mounts(v)]
+    if still or protected_reasons(disk):
+        raise RuntimeError("It's still mounted somewhere, so I stopped before erasing anything: " + ", ".join(still))
+    run(["sync"], timeout=120)
+
+    # 2. Wipe old signatures, write a fresh partition table with one partition
+    path = disk["path"]
+    for v in disk["volumes"]:
+        if v["kname"] != disk["kname"]:
+            run(["wipefs", "-a", "-q", v["path"]], timeout=60)
+    rc, out, err = run(["wipefs", "-a", "-q", path], timeout=60)
+    if rc != 0:
+        raise RuntimeError("Couldn't clear the old filesystem signatures: " + (err or out).strip())
+    table = "gpt" if disk["size"] > 2 * 1024 ** 4 else "dos"      # MBR for old-gear friendliness, GPT past 2 TB
+    rc, out, err = run(["sfdisk", "-q", "--wipe", "always", "--wipe-partitions", "always", path],
+                       input_text=f"label: {table}\n,,{FORMATS[fs][table]}\n", timeout=120)
+    if rc != 0:
+        raise RuntimeError("Couldn't write a new partition table: " + (err or out).strip())
+    run(["udevadm", "settle", "-t", "10"], timeout=15)
+    part = wait_for_partition(path)
+
+    # 3. The new filesystem
+    label = fs_label(fs, name)
+    rc, out, err = run(mkfs_cmd(fs, label, part["path"]), timeout=1800)
+    if rc != 0:
+        raise RuntimeError(f"The drive is wiped, but making the {FORMATS[fs]['nice']} filesystem failed: "
+                           + (err or out).strip()[-800:])
+    run(["udevadm", "settle", "-t", "10"], timeout=15)
+
+    # 4. Remember the new name; old auto-mount choices pointed at filesystems that no longer exist
+    with memory_lock:
+        m = memory()
+        e = m["disks"].setdefault(disk["key"], {"firstSeen": time.time(), "timesSeen": 1})
+        e["nickname"] = name
+        e["formatted"] = {"at": time.time(), "fs": fs}
+        for u in old_uuids:
+            m["automount"].pop(u, None)
+        save_json(MEMORY_FILE, m)
+    refresh()
+    result = {"ok": True, "fs": fs, "fsNice": FORMATS[fs]["nice"], "label": label, "path": part["path"], "table": table}
+    who = name or label or disk["model"] or disk["kname"]
+    if body.get("mount", True):
+        try:
+            result.update(do_mount(part["kname"], "rw", quiet=True))
+        except Exception as e:  # noqa: BLE001
+            result["mountError"] = str(e)
+    add_event("formatted", f"🧹 {who} is squeaky clean",
+              f"{FORMATS[fs]['nice']} on {part['path']}" + (f", mounted at {result['mountpoint']}" if result.get("mountpoint") else ""),
+              disk=disk["key"])
+    return result
 
 
 # ---------------------------------------------------------------- background: watch for plug-ins, auto-mount, tidy up
@@ -894,7 +1121,7 @@ def snapshot():
     history = [{"key": k, "present": k in present, **v} for k, v in mem["disks"].items()]
     history.sort(key=lambda h: h.get("lastSeen") or 0, reverse=True)
     return {"host": os.uname().nodename, "root": str(ROOT), "lxcPath": LXC_PATH, "gen": gen, "disks": disks,
-            "events": evs, "history": history, "now": time.time()}
+            "events": evs, "history": history, "now": time.time(), "formats": format_tools()}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -983,6 +1210,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/eject":
                 with op_lock:
                     return self.send_json(do_eject(body.get("dev", "")))
+            if path == "/api/format":
+                with op_lock:
+                    return self.send_json(do_format(body))
             if path == "/api/disk":
                 return self.send_json(self.save_disk(body))
             if path == "/api/automount":

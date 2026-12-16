@@ -50,7 +50,8 @@ const TIPS = ["Mounts are read-only unless you ask for read-write, so poking aro
   "Mounted drives show up in the files share under the same folder name.",
   "Click a path to copy it.",
   "Can't unmount? I'll tell you exactly who's still holding on.",
-  "Pick 'Auto-mount' on a partition and I'll mount it every time that drive comes back."];
+  "Pick 'Auto-mount' on a partition and I'll mount it every time that drive comes back.",
+  "🧹 Format wipes a drive clean, but only after you type its name. exFAT is the one that works everywhere."];
 
 function quip(d) {
   const s = d.size, sm = d.smart || {};
@@ -196,7 +197,7 @@ function diskHTML(d, cls = "") {
         ${d.note ? `<div class="note">${esc(d.note)}</div>` : ""}
         <div class="badges">${smartBadge(d)}</div>
       </div>
-      ${d.usb && !cls.includes("leaving") ? `<div class="headbtns"><button class="danger small" data-act="eject" data-dev="${esc(d.kname)}" title="Unmount everything and power it down">⏏ Eject</button></div>` : ""}
+      ${d.usb && !cls.includes("leaving") ? `<div class="headbtns"><button class="small format" data-act="format" data-dev="${esc(d.kname)}" title="Erase it and start fresh (asks for its name first)">🧹 Format</button><button class="danger small" data-act="eject" data-dev="${esc(d.kname)}" title="Unmount everything and power it down">⏏ Eject</button></div>` : ""}
     </div>
     ${cls.includes("leaving") ? `<div class="quip" style="font-size:16px;margin-top:10px">Safe to unplug!</div>` : d.volumes.map((v) => volHTML(d, v)).join("")}
   </article>`;
@@ -249,6 +250,7 @@ function handleEvents() {
     else if (e.kind === "unplugged") toast(e.title, "", "");
     else if (e.kind === "ejected") { /* the Eject button already celebrated */ }
     else if (e.kind === "error") toast(e.title, e.detail, "bad");
+    else if (e.kind === "formatted") { /* the Format dialog already celebrated */ }
     else if (e.title.startsWith("Auto-mounted")) toast("✨ " + e.title, e.detail, "good");
   }
 }
@@ -315,6 +317,7 @@ document.addEventListener("click", async (ev) => {
       <p class="dimtext">These are for a shell on Picard. I don't run them for you, on purpose.</p><pre>${esc(v.hint)}</pre>
       <div class="row"><button data-copytext="1">Copy</button></div>`, (m) => { $("[data-copytext]", m).onclick = () => navigator.clipboard?.writeText(v.hint).then(() => toast("Copied")); }); }
     case "edit": return editDisk(b.dataset.key);
+    case "format": return formatDisk(dev);
   }
 });
 
@@ -344,7 +347,7 @@ $("#modalClose").onclick = closeModal;
 $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 
-function showBusy(dev, r) {
+function showBusy(dev, r, retry) {
   const [d, v] = findVol(dev);
   const name = v ? (v.label || v.kname) : diskName(findDisk(dev));
   const list = r.busy.map((p) => `<div class="culprit"><b>${esc(p.name)}</b> (pid ${p.pid}, ${esc(p.user)})${p.container ? ` in container <b>${esc(p.container)}</b>` : " on Picard"}
@@ -354,6 +357,7 @@ function showBusy(dev, r) {
     <p class="dimtext">These still have something open on <code>${esc(r.mountpoint)}</code>. Unmounting now could lose data, so I didn't.</p>${list}
     <div class="row"><button class="primary" id="retry">Try again</button></div>`, (m) => {
     $("#retry", m).onclick = async () => {
+      if (retry) return retry();
       const again = await api(r.mountpoint && v ? "/api/unmount" : "/api/eject", { dev });
       if (again.ok) { closeModal(); toast("Let go at last. 🎉", "", "good"); }
       else if (again.busy) { showBusy(dev, again); toast("Still holding on…", "", "warn"); }
@@ -394,6 +398,107 @@ function editDisk(key) {
       poll.now?.();
     };
   });
+}
+
+/* ------------------------------------------------------------------ format */
+const DOOM = ["Last chance to rescue those vacation photos.", "There is no Ctrl+Z for this. I checked.",
+  "Whatever's on here is about to become a fond memory.", "The bits will be sent to a nice farm upstate.",
+  "Once it's gone, it's gone. Like the 2000s.", "Measure twice, format once."];
+const READY = ["Okay, you mean it. 😬", "Name checks out. Finger on the button…", "Confirmed. Say goodbye to the old bits.",
+  "That's the one. No take-backs."];
+const SWEEPING = ["Sweeping up the old bits…", "Shaking out the rug…", "Laying down a fresh filesystem…", "Fluffing the sectors…"];
+const CLEAN = ["Fresh as a daisy.", "Squeaky clean.", "Like it just came out of the box.", "Spotless. Not a byte out of place."];
+
+// Same rules as the server's fs_label(): what the new name turns into as a volume label.
+function labelFor(fs, name, max) {
+  let s = (name || "").replace(/[^A-Za-z0-9 _-]/g, "").trim();
+  if (fs === "vfat") s = s.toUpperCase();
+  return s.slice(0, max).trim();
+}
+
+function formatDisk(dev) {
+  const d = findDisk(dev);
+  if (!d) return;
+  const name = diskName(d);
+  const fmts = S.formats || [];
+  const first = (fmts.find((f) => f.ok) || {}).fs;
+  const vols = d.volumes.map((v) => `<li><b>${esc(v.label || v.partlabel || v.kname)}</b> · ${esc(v.fsNice)} · ${bytes(v.size)}` +
+    (v.usage && v.usage.total ? ` · <b>${bytes(v.usage.used)}</b> of stuff on it` : "") +
+    (v.mounted ? ` · mounted at <code>${esc(v.mountpoint)}</code> (I'll unmount it)` : "") + `</li>`).join("");
+  const opts = fmts.map((f) => `<label class="fsopt ${f.ok ? "" : "off"}"><input type="radio" name="fs" value="${esc(f.fs)}"
+      ${f.fs === first ? "checked" : ""} ${f.ok ? "" : "disabled"}><span><b>${esc(f.nice)}</b>${f.fs === "exfat" ? ` <span class="badge good">recommended</span>` : ""}
+      <span class="dimtext">${esc(f.blurb)}</span>${f.ok ? "" : `<span class="dimtext">Picard needs <code data-copy="${esc(f.install)}" title="Copy">${esc(f.install)}</code> first.</span>`}</span></label>`).join("");
+  showModal(`<h2>🧹 Format ${esc(name)}?</h2>
+    <div class="dimtext">${esc([d.vendor, d.model].filter(Boolean).join(" ") || "Unknown model")} · ${bytes(d.size)} · <code>${esc(d.path)}</code>${d.serial ? " · S/N " + esc(d.serial) : ""}</div>
+    <div class="doom">⚠️ <b>Everything on this drive gets erased.</b> No undo. ${esc(pick(DOOM))}<ul>${vols}</ul></div>
+    <div class="form">
+      <div><div class="dimtext" style="font-size:13px;margin-bottom:4px">Make it</div><div class="fsopts">${opts || `<span class="dimtext">Reload the page.</span>`}</div></div>
+      <label>New name (also its folder and volume label)<input id="fname" maxlength="40" value="${esc(d.nickname || name)}">
+        <span class="dimtext folderprev" id="fprev"></span></label>
+      <label class="check"><input type="checkbox" id="fmount" checked> Mount it read-write when it's done</label>
+      <label class="confirm">To prove you mean it, type <b class="say">${esc(name)}</b> below
+        <input id="fconfirm" autocomplete="off" spellcheck="false" placeholder="${esc(name)}">
+        <span class="dimtext" id="fok">&nbsp;</span></label>
+    </div>
+    <div class="row"><button id="fcancel">Never mind</button><button id="fgo" class="danger" disabled>Type the name first</button></div>`, (m) => {
+    const fsNow = () => ($('input[name="fs"]:checked', m) || {}).value;
+    const go = $("#fgo", m), cf = $("#fconfirm", m);
+    const update = () => {
+      const fs = fsNow(), f = fmts.find((x) => x.fs === fs);
+      const nm = $("#fname", m).value, lab = f ? labelFor(fs, nm, f.labelMax) : "", folder = folderFor(nm);
+      $("#fprev", m).innerHTML = (folder ? `📁 <code>${esc(S.root)}/${esc(folder)}</code>` : `📁 No name: the folder goes by its label.`) +
+        ` · 🏷️ label <code>${esc(lab || "(none)")}</code>${f && nm.trim() && lab !== nm.trim() ? ` <span class="dimtext">(${esc(f.nice)} labels: ${f.labelMax} plain characters${fs === "vfat" ? ", upper-case" : ""})</span>` : ""}`;
+      const match = cf.value === name;
+      go.disabled = !match || !fs;
+      go.textContent = !fs ? "Nothing I can make yet" : match ? `💣 Erase ${name} and make it ${f.nice}` : "Type the name first";
+      if (match && !cf.dataset.ready) { cf.dataset.ready = "1"; $("#fok", m).textContent = pick(READY); $("#fgo", m).classList.add("armed"); }
+      if (!match) { delete cf.dataset.ready; go.classList.remove("armed");
+        $("#fok", m).innerHTML = cf.value && !name.startsWith(cf.value) ? "That's not quite it. Exactly as shown, capitals and all." : "&nbsp;"; }
+    };
+    m.querySelectorAll('input[name="fs"]').forEach((r) => (r.onchange = update));
+    $("#fname", m).oninput = update; cf.oninput = update;
+    cf.addEventListener("paste", (e) => { e.preventDefault(); toast("Nice try. 😏", "Type it out. That's the whole point."); });
+    $("#fcancel", m).onclick = () => { closeModal(); toast(pick(["Phew. Nothing was harmed.", "Wise. The bits live another day.", "Stand down. All files accounted for."])); };
+    update();
+    cf.focus();
+    const run = async () => {
+      const body = { dev, key: d.key, confirm: cf.value, fs: fsNow(), name: $("#fname", m).value, mount: $("#fmount", m).checked };
+      $("#modalBody").querySelectorAll("input,button").forEach((x) => (x.disabled = true));
+      go.textContent = "⏳ " + pick(SWEEPING);
+      const spin = setInterval(() => { go.textContent = "⏳ " + pick(SWEEPING); }, 2500);
+      busyUntil = Date.now() + 30 * 60000;
+      let r;
+      try { r = await api("/api/format", body); } finally { clearInterval(spin); busyUntil = 0; }
+      if (r.ok) {
+        closeModal();
+        toast(`🧹 ${pick(CLEAN)} ${body.name || name} is ${r.fsNice} now.`,
+          r.mountpoint ? `Mounted read-write at ${r.mountpoint}` : r.mountError ? `Formatted fine, but mounting it failed: ${r.mountError}` : r.path, r.mountError ? "warn" : "good");
+        confetti(30, ["🧹", "🫧", "✨", "🧽", "💾"]);
+        known.delete(d.key);
+      } else if (r.busy) {
+        showBusy(dev, r, () => formatAgain(body));
+      } else {
+        if ($("#fgo") === go) {           // dialog still open: let them fix it and try again
+          $("#modalBody").querySelectorAll("input,button").forEach((x) => (x.disabled = false));
+          $("#modalBody").querySelectorAll(".fsopt.off input").forEach((x) => (x.disabled = true));
+          update();
+        }
+        toast("Didn't format it", r.error, "bad");
+      }
+      poll.now?.();
+    };
+    go.onclick = run;
+    cf.addEventListener("keydown", (e) => { if (e.key === "Enter" && !go.disabled) run(); });
+  });
+}
+
+async function formatAgain(body) {
+  toast("Trying again…");
+  const r = await api("/api/format", body);
+  if (r.ok) { closeModal(); toast(`🧹 ${pick(CLEAN)}`, r.mountpoint ? `Mounted read-write at ${r.mountpoint}` : r.path, "good"); confetti(30, ["🧹", "🫧", "✨"]); }
+  else if (r.busy) { showBusy(body.dev, r, () => formatAgain(body)); toast("Still holding on…", "", "warn"); }
+  else toast("Didn't format it", r.error, "bad");
+  poll.now?.();
 }
 
 /* ------------------------------------------------------------------ browsing */

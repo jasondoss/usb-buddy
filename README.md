@@ -31,7 +31,16 @@ Open it at **http://10.0.7.21:8099** (Picard's address; the installer prints the
 - If a drive gets **yanked out while mounted**, it cleans up the dead mount (and gives you a hard time about it).
 - **Updates itself from GitHub** (⚙ → Updates), like YT Buddy and Fiscus, once it's installed from a GitHub repo.
 
-What it won't do (on purpose, for now): wipe, format, repartition, assemble RAID sets, import ZFS pools or activate LVM.
+- **Format (🧹)** wipes a USB drive and gives it one fresh partition: **exFAT** (the default: Windows, Mac and Linux, big
+  files fine), **FAT32** (old gear, 4 GB per file max), **NTFS** or **ext4**. You can give it a new name at the same time (it
+  becomes the nickname, the folder and the volume label) and have it mounted read-write when it's done. The Format button
+  stays grey until you **type the drive's current name exactly** (no pasting). It unmounts the drive first (on Picard and in
+  the files LXC), stops if anything still has it open, and refuses outright on internal disks, Picard's own system disk,
+  anything mounted outside `/srv`, swap, RAID/LVM members and disks in an imported ZFS pool. Drives up to 2 TB get an MBR
+  partition table (friendliest for old gear), bigger ones GPT. exFAT and NTFS need `exfatprogs` and `ntfs-3g` on Picard;
+  if one is missing, the dialog shows the `apt install` line.
+
+What it won't do (on purpose): repartition into several partitions, assemble RAID sets, import ZFS pools or activate LVM.
 
 ## How it's built
 
