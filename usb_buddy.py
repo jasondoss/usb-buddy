@@ -349,8 +349,25 @@ def _refresh():
         if any(v["mounted"] for v in d["volumes"]):
             add_event("yanked", f"{nice_name(d)} was pulled out while mounted",
                       "Rude! I cleaned up the leftover mount. Next time hit Eject first.", disk=k)
+            record_yank(d)
         else:
             add_event("unplugged", f"{nice_name(d)} unplugged", "", disk=k)
+
+
+def record_yank(d):
+    """Remember a drive pulled out while mounted until someone owns up to it (the big angry face), across reloads and
+    restarts. Also keeps the score: how many yanks, and how long the streak was before this one."""
+    now = time.time()
+    with memory_lock:
+        m = memory()
+        prev = m.get("lastYankAt")
+        m["yankCount"] = m.get("yankCount", 0) + 1
+        m["lastYankAt"] = now
+        pending = m.setdefault("yanks", [])
+        pending.append({"key": d["key"], "name": nice_name(d), "at": now, "streak": (now - prev) if prev else None,
+                        "mountpoints": [mp for v in d["volumes"] for mp in v["mountpoints"]]})
+        del pending[:-10]
+        save_json(MEMORY_FILE, m)
 
 
 def nice_name(d):
@@ -1121,7 +1138,8 @@ def snapshot():
     history = [{"key": k, "present": k in present, **v} for k, v in mem["disks"].items()]
     history.sort(key=lambda h: h.get("lastSeen") or 0, reverse=True)
     return {"host": os.uname().nodename, "root": str(ROOT), "lxcPath": LXC_PATH, "gen": gen, "disks": disks,
-            "events": evs, "history": history, "now": time.time(), "formats": format_tools()}
+            "events": evs, "history": history, "now": time.time(), "formats": format_tools(),
+            "yanks": mem.get("yanks", []), "yankCount": mem.get("yankCount", 0), "lastYankAt": mem.get("lastYankAt")}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1217,6 +1235,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(self.save_disk(body))
             if path == "/api/automount":
                 return self.send_json(self.save_automount(body))
+            if path == "/api/yank/ack":
+                with memory_lock:
+                    m = memory()
+                    m["yanks"] = []
+                    save_json(MEMORY_FILE, m)
+                add_event("forgiven", "Apology accepted", "The angry face stands down. For now.")
+                return self.send_json({"ok": True})
             if path == "/api/forget":
                 return self.send_json(self.forget(body))
             if path == "/api/smart":

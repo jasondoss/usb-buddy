@@ -28,7 +28,9 @@ Open it at **http://10.0.7.21:8099** (Picard's address; the installer prints the
   ("old UDM disk, nothing worth keeping") and you'll know which keys in the drawer you've already been through.
 - **Auto-mount, per partition**: the dropdown on a partition can say "Auto-mount read-only/read-write" and it will mount every
   time that drive comes back. Everything else just shows up and waits for you.
-- If a drive gets **yanked out while mounted**, it cleans up the dead mount (and gives you a hard time about it).
+- If a drive gets **yanked out while mounted**, it cleans up the dead mount and gives you a hard time about it: the screen
+  flashes red and a big angry face stays up (even after a reload, in every open tab) until you apologize. It also keeps
+  a "days without a yank" score.
 - **Updates itself from GitHub** (⚙ → Updates), like YT Buddy and Fiscus, once it's installed from a GitHub repo.
 
 - **Format (🧹)** wipes a USB drive and gives it one fresh partition: **exFAT** (the default: Windows, Mac and Linux, big

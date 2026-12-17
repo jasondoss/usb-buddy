@@ -51,7 +51,8 @@ const TIPS = ["Mounts are read-only unless you ask for read-write, so poking aro
   "Click a path to copy it.",
   "Can't unmount? I'll tell you exactly who's still holding on.",
   "Pick 'Auto-mount' on a partition and I'll mount it every time that drive comes back.",
-  "🧹 Format wipes a drive clean, but only after you type its name. exFAT is the one that works everywhere."];
+  "🧹 Format wipes a drive clean, but only after you type its name. exFAT is the one that works everywhere.",
+  "Pull a drive out while it's mounted and you'll meet the angry face. Ask me how I know."];
 
 function quip(d) {
   const s = d.size, sm = d.smart || {};
@@ -246,7 +247,7 @@ function handleEvents() {
     lastEvent = e.id;
     const n = e.title.replace(/ (plugged in|unplugged|was pulled out while mounted|is safe to unplug)$/, "");
     if (e.kind === "plugged") { toast(pick(GREETINGS).replace("{n}", n), e.detail, "good"); confetti(); }
-    else if (e.kind === "yanked") toast("😱 " + e.title, e.detail, "bad");
+    else if (e.kind === "yanked") { /* the big angry face handles this one */ }
     else if (e.kind === "unplugged") toast(e.title, "", "");
     else if (e.kind === "ejected") { /* the Eject button already celebrated */ }
     else if (e.kind === "error") toast(e.title, e.detail, "bad");
@@ -255,10 +256,79 @@ function handleEvents() {
   }
 }
 
+/* ------------------------------------------------------------------ yanked while mounted: the angry face */
+const FACES = ["😡", "🤬", "😤", "👺", "💢"];
+const SCOLD = ["I had files open on that!", "Do you pull the tablecloth out from under dinner too?",
+  "That's how filesystems get trust issues.", "The Eject button is RIGHT THERE. It's red. It says Eject.",
+  "Somewhere, a FAT table just cried.", "I'm not mad. I'm just disappointed. (I'm also mad.)",
+  "Bits were in flight! In FLIGHT!", "My therapist is going to hear about this."];
+const SORRY = ["I'm sorry, I'll hit Eject next time", "It won't happen again (it will)", "I promise to use Eject",
+  "Forgive me, USB Buddy", "My bad. Eject first. Got it."];
+let yankShown = "";      // which yanks the overlay is showing, so polling doesn't redraw it every 2 s
+
+function since(sec) {
+  const d = sec / 86400;
+  if (d >= 1) return `${Math.floor(d)} day${Math.floor(d) === 1 ? "" : "s"}`;
+  const h = sec / 3600;
+  if (h >= 1) return `${Math.floor(h)} hour${Math.floor(h) === 1 ? "" : "s"}`;
+  const m = Math.max(1, Math.round(sec / 60));
+  return `${m} minute${m === 1 ? "" : "s"}`;
+}
+
+function showYanks() {
+  const y = (S && S.yanks) || [];
+  const box = $("#yank");
+  document.title = y.length ? "😡 YANKED! · USB Buddy" : "USB Buddy";
+  if (!y.length) { box.classList.add("hidden"); yankShown = ""; return; }
+  const sig = y.map((x) => x.at).join(",");
+  if (sig === yankShown) return;
+  const fresh = !yankShown;
+  yankShown = sig;
+  const names = y.map((x) => x.name);
+  const list = names.length === 1 ? `<b>${esc(names[0])}</b>` : names.slice(0, -1).map((n) => `<b>${esc(n)}</b>`).join(", ") + ` and <b>${esc(names[names.length - 1])}</b>`;
+  const last = y[y.length - 1];
+  const where = y.flatMap((x) => x.mountpoints || []);
+  const before = y[0].streak;   // the streak that this batch of yanks broke
+  const streak = before ? `You'd gone <b>${since(before)}</b> without yanking a drive. Back to zero.` : "Your first offense. It's on your permanent record now.";
+  $("#yankFace").textContent = y.length > 1 ? "🤬" : pick(FACES);
+  $("#yankTitle").textContent = y.length > 1 ? `YOU YANKED ${y.length} OF THEM.` : "YOU YANKED IT.";
+  $("#yankBody").innerHTML = `<p class="yanklead">${list} ${names.length === 1 ? "was" : "were"} pulled out while mounted${where.length ? ` at <code>${where.map(esc).join("</code>, <code>")}</code>` : ""}, ${esc(ago(last.at))}.</p>
+    <p class="yankscold">${esc(pick(SCOLD))}</p>
+    <div class="board"><div class="days">0</div><div>DAYS WITHOUT<br>A YANK</div></div>
+    <p class="dimtext">${streak} Lifetime yanks: <b>${S.yankCount || y.length}</b>. I cleaned up the mess, but next time hit <b>⏏ Eject</b> first.</p>`;
+  $("#yankAck").textContent = pick(SORRY);
+  $("#yankAck").disabled = false;
+  box.classList.remove("hidden");
+  if (fresh) flashYank();
+}
+
+// a yank that happened while this tab was in the background still gets its full red flash when you come back
+let flashOwed = false;
+function flashYank() {
+  const box = $("#yank");
+  if (document.hidden) { flashOwed = true; return; }
+  flashOwed = false;
+  box.classList.remove("flashing"); void box.offsetWidth; box.classList.add("flashing");
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && flashOwed && !$("#yank").classList.contains("hidden")) flashYank();
+  if (!document.hidden) poll.now().catch(() => {});
+});
+
+$("#yankAck").onclick = async () => {
+  const b = $("#yankAck");
+  b.disabled = true;
+  const r = await api("/api/yank/ack", {});
+  if (!r.ok) { b.disabled = false; return toast("Couldn't hear your apology", r.error || "", "bad"); }
+  S.yanks = []; showYanks();
+  toast(pick(["Apology accepted. This time.", "Fine. We're good. 🙂", "Forgiven, not forgotten.", "Okay. Hug it out. 🫂"]), "", "good");
+  confetti(12, ["🕊️", "💾", "🙏"]);
+};
+
 async function poll() {
   try {
     const j = await api("/api/state");
-    if (j.disks) { S = j; handleEvents(); render(); }
+    if (j.disks) { S = j; handleEvents(); render(); showYanks(); }
   } catch { $("#summary").textContent = "Can't reach USB Buddy. Retrying…"; }
   setTimeout(poll, document.hidden ? 10000 : 2000);
 }
@@ -603,7 +673,7 @@ $("#updatesBtn").onclick = async () => {
 };
 
 $("#tip").textContent = "💡 " + pick(TIPS);
-poll.now = async () => { const j = await api("/api/state"); if (j.disks) { S = j; render(); } };
+poll.now = async () => { const j = await api("/api/state"); if (j.disks) { S = j; render(); showYanks(); } };
 poll();
 checkUpdateDot();
 setInterval(checkUpdateDot, 30 * 60 * 1000);
